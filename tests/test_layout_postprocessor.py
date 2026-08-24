@@ -480,3 +480,96 @@ def test_direct_child_uses_tightest_container() -> None:
     by_id = {cluster.id: cluster for cluster in result}
     assert by_id[1].children == []
     assert [child.id for child in by_id[2].children] == [3]
+
+
+def _printed_cluster(
+    index: int,
+    bbox: BoundingBox,
+    first_cell: int,
+    label: DocItemLabel = DocItemLabel.TEXT,
+) -> Cluster:
+    """A cluster carrying one cell, so it has a position in the PDF's print order."""
+    cluster = _cluster(index, bbox, label)
+    cluster.cells = [_text_cell(first_cell, bbox)]
+    return cluster
+
+
+def test_sort_clusters_rows_keeps_answers_beside_their_questions() -> None:
+    # A flattened AcroForm appends every field value after the whole static
+    # form, so all three answers print after all three questions even though
+    # each sits on its question's baseline. Print order alone heaps them at the
+    # end of the page.
+    processor = object.__new__(LayoutPostprocessor)
+    clusters = [
+        _printed_cluster(1, BoundingBox(l=20, t=10, r=300, b=20), first_cell=0),
+        _printed_cluster(2, BoundingBox(l=20, t=40, r=300, b=50), first_cell=1),
+        _printed_cluster(3, BoundingBox(l=20, t=70, r=300, b=80), first_cell=2),
+        _printed_cluster(4, BoundingBox(l=560, t=10, r=570, b=20), first_cell=90),
+        _printed_cluster(5, BoundingBox(l=560, t=40, r=570, b=50), first_cell=91),
+        _printed_cluster(6, BoundingBox(l=560, t=70, r=570, b=80), first_cell=92),
+    ]
+
+    ordered = processor._sort_clusters(clusters, mode="rows")
+
+    assert [c.id for c in ordered] == [1, 4, 2, 5, 3, 6]
+
+
+def test_sort_clusters_rows_tolerates_subpoint_baseline_offsets() -> None:
+    # The answer glyph is 0.1pt higher than the question it belongs to. Sorting
+    # on bbox.t alone would emit it first; sharing a row keeps it second.
+    processor = object.__new__(LayoutPostprocessor)
+    question = _printed_cluster(1, BoundingBox(l=20, t=57.0, r=300, b=63.5), 0)
+    answer = _printed_cluster(2, BoundingBox(l=560, t=56.9, r=570, b=64.5), 90)
+
+    ordered = processor._sort_clusters([answer, question], mode="rows")
+
+    assert [c.id for c in ordered] == [1, 2]
+
+
+def test_sort_clusters_rows_preserves_print_order_within_a_row() -> None:
+    # Print order is the only signal that a document reads right-to-left, so
+    # geometry must not reorder clusters that share a row. Here the cluster
+    # printed first sits on the right.
+    processor = object.__new__(LayoutPostprocessor)
+    first = _printed_cluster(1, BoundingBox(l=400, t=10, r=500, b=20), first_cell=0)
+    second = _printed_cluster(2, BoundingBox(l=100, t=10, r=200, b=20), first_cell=1)
+
+    ordered = processor._sort_clusters([second, first], mode="rows")
+
+    assert [c.id for c in ordered] == [1, 2]
+
+
+def test_sort_clusters_rows_orders_rows_top_to_bottom() -> None:
+    # Across rows geometry wins, whatever the print order was.
+    processor = object.__new__(LayoutPostprocessor)
+    lower = _printed_cluster(1, BoundingBox(l=20, t=200, r=300, b=210), first_cell=0)
+    upper = _printed_cluster(2, BoundingBox(l=20, t=10, r=300, b=20), first_cell=90)
+
+    ordered = processor._sort_clusters([lower, upper], mode="rows")
+
+    assert [c.id for c in ordered] == [2, 1]
+
+
+def test_sort_clusters_rows_keeps_tall_cluster_with_its_neighbour() -> None:
+    # A question wrapping to three lines still shares a row with the short
+    # answer beside it.
+    processor = object.__new__(LayoutPostprocessor)
+    tall = _printed_cluster(1, BoundingBox(l=20, t=100, r=500, b=140), first_cell=0)
+    short = _printed_cluster(2, BoundingBox(l=560, t=106, r=570, b=114), first_cell=90)
+
+    ordered = processor._sort_clusters([short, tall], mode="rows")
+
+    assert [c.id for c in ordered] == [1, 2]
+
+
+def test_sort_clusters_id_mode_is_unchanged() -> None:
+    # Non-container wrappers keep print order, so this path must not move.
+    processor = object.__new__(LayoutPostprocessor)
+    clusters = [
+        _printed_cluster(1, BoundingBox(l=20, t=10, r=300, b=20), first_cell=5),
+        _printed_cluster(2, BoundingBox(l=560, t=10, r=570, b=20), first_cell=1),
+    ]
+
+    ordered = processor._sort_clusters(clusters, mode="id")
+
+    assert [c.id for c in ordered] == [2, 1]

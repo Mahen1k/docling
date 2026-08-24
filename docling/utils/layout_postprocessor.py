@@ -171,6 +171,9 @@ class LayoutPostprocessor:
         "wrapper": {"area_threshold": 2.0, "conf_threshold": 0.2},
     }
 
+    # Wrappers that are two-dimensional layouts rather than running text. Their
+    # children are ordered by geometry instead of by print order -- see
+    # `_sort_clusters(mode="rows")`.
     CONTAINER_TYPES = {
         DocItemLabel.FORM,
         DocItemLabel.KEY_VALUE_REGION,
@@ -455,7 +458,11 @@ class LayoutPostprocessor:
         if not children:
             return
 
-        cluster.children = self._sort_clusters(children, mode="id")
+        # Print order is a good proxy for reading order inside a table or a
+        # picture, but not inside a form: see `mode="rows"`.
+        cluster.children = self._sort_clusters(
+            children, mode="rows" if cluster.label in self.CONTAINER_TYPES else "id"
+        )
 
         if cluster.label in self.CONTAINER_TYPES:
             cluster.bbox = BoundingBox(
@@ -783,6 +790,53 @@ class LayoutPostprocessor:
         """Sort cells by their source/parser index."""
         return sorted(cells, key=lambda c: c.index)
 
+    @staticmethod
+    def _sort_by_rows(clusters: list[Cluster]) -> list[Cluster]:
+        """Order clusters by row, keeping print order within each row.
+
+        Geometry decides only which row a cluster belongs to; print order still
+        decides the sequence inside a row. That split matters both ways.
+
+        Print order alone is wrong across rows: in a flattened AcroForm every
+        field value is appended after the whole static form, so a page's answers
+        all sort behind its questions and end up heaped at the bottom, far from
+        what they answer.
+
+        Geometry alone is wrong inside a row. Sorting on `bbox.l` imposes a
+        left-to-right reading order, which is not the reading order of a
+        right-to-left document -- and print order is the only signal docling has
+        that a document is right-to-left. Keeping it intact within a row leaves
+        those pages exactly as they were.
+
+        Two clusters share a row when their vertical extents overlap by more
+        than half the shorter one, which keeps a tall multi-line question on the
+        same row as the short answer beside it.
+        """
+        rows: list[list[Cluster]] = []
+        for cluster in sorted(clusters, key=lambda c: (c.bbox.t, c.bbox.l)):
+            anchor = rows[-1][0] if rows else None
+            if anchor is not None:
+                overlap = min(anchor.bbox.b, cluster.bbox.b) - max(
+                    anchor.bbox.t, cluster.bbox.t
+                )
+                shorter = min(
+                    anchor.bbox.b - anchor.bbox.t, cluster.bbox.b - cluster.bbox.t
+                )
+                if shorter > 0 and overlap > 0.5 * shorter:
+                    rows[-1].append(cluster)
+                    continue
+            rows.append([cluster])
+
+        def print_order(cluster: Cluster) -> tuple[int, float]:
+            first_cell = (
+                min(cell.index for cell in cluster.cells)
+                if cluster.cells
+                else sys.maxsize
+            )
+            return (first_cell, cluster.bbox.l)
+
+        return [c for row in rows for c in sorted(row, key=print_order)]
+
     def _sort_clusters(
         self, clusters: list[Cluster], mode: str = "id"
     ) -> list[Cluster]:
@@ -800,6 +854,8 @@ class LayoutPostprocessor:
                     cluster.bbox.l,
                 ),
             )
+        elif mode == "rows":  # Group into visual rows; print order within a row.
+            return self._sort_by_rows(clusters)
         elif mode == "tblr":  # Sort top-to-bottom, then left-to-right ("row first")
             return sorted(
                 clusters, key=lambda cluster: (cluster.bbox.t, cluster.bbox.l)
