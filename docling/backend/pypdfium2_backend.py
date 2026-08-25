@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from importlib.metadata import version
 from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional, Union
+from typing import TYPE_CHECKING, Final, List, Optional, Union
 
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
@@ -32,6 +32,17 @@ from docling.datamodel.backend_options import PdfBackendOptions
 from docling.exceptions import DocumentLoadError
 from docling.utils.locks import pypdfium2_lock
 from docling.utils.pdf_outline import _PdfOutlineItem, extract_outline_from_pdfium
+
+_RENDER_OVERSAMPLE: Final[float] = 1.5
+"""Render above the requested scale, then downsample, to sharpen the result."""
+
+_OVERSAMPLE_MAX_EDGE_PX: Final[int] = 4000
+"""Longest requested edge that still gets the oversample.
+
+Past this the extra sharpness is imperceptible while the intermediate bitmap
+costs 2.25x the pixels of the result -- and it is held alongside the PIL copy,
+so a large page would allocate several GiB to gain nothing.
+"""
 
 
 def _merge_overlapping_boxes(
@@ -270,6 +281,7 @@ class PyPdfiumPageBackend(ManagedPdfiumPageBackend):
             )
             self.valid = False
         self.text_page: Optional[PdfTextPage] = None
+        self._seg_page: Optional[SegmentedPdfPage] = None
 
     def is_valid(self) -> bool:
         return self.valid
@@ -544,21 +556,25 @@ class PyPdfiumPageBackend(ManagedPdfiumPageBackend):
         if not self.valid:
             return None
 
-        text_cells = self._compute_text_cells()
+        # Cached like the docling-parse backends do: rebuilding meant re-running
+        # the whole text extraction, and callers reach for this once per table.
+        if self._seg_page is None:
+            text_cells = self._compute_text_cells()
 
-        # Get the PDF page geometry from pypdfium2
-        dimension = get_pdf_page_geometry(self._require_page())
+            # Get the PDF page geometry from pypdfium2
+            dimension = get_pdf_page_geometry(self._require_page())
 
-        # Create SegmentedPdfPage
-        return SegmentedPdfPage(
-            dimension=dimension,
-            textline_cells=text_cells,
-            char_cells=[],
-            word_cells=[],
-            has_textlines=len(text_cells) > 0,
-            has_words=False,
-            has_chars=False,
-        )
+            # Create SegmentedPdfPage
+            self._seg_page = SegmentedPdfPage(
+                dimension=dimension,
+                textline_cells=text_cells,
+                char_cells=[],
+                word_cells=[],
+                has_textlines=len(text_cells) > 0,
+                has_words=False,
+                has_chars=False,
+            )
+        return self._seg_page
 
     def get_text_cells(self) -> Iterable[TextCell]:
         return self._compute_text_cells()
@@ -584,18 +600,24 @@ class PyPdfiumPageBackend(ManagedPdfiumPageBackend):
             padbox.r = page_size.width - padbox.r
             padbox.t = page_size.height - padbox.t
 
+        target_size = (round(cropbox.width * scale), round(cropbox.height * scale))
+        oversample = (
+            _RENDER_OVERSAMPLE if max(target_size) <= _OVERSAMPLE_MAX_EDGE_PX else 1.0
+        )
+
         with pypdfium2_lock:
             bitmap = self._require_page().render(
-                scale=scale * 1.5,
+                scale=scale * oversample,
                 rotation=0,  # no additional rotation
                 crop=padbox.as_tuple(),
             )
             image = bitmap.to_pil().copy()
             bitmap.close()
-        # We resize the image from 1.5x the given scale to make it sharper.
-        image = image.resize(
-            size=(round(cropbox.width * scale), round(cropbox.height * scale))
-        )
+        # We resize the image from the oversampled scale to make it sharper.
+        # Skipped when the render already matches, so a large page does not pay
+        # for a second full-size buffer.
+        if image.size != target_size:
+            image = image.resize(size=target_size)
 
         return image
 

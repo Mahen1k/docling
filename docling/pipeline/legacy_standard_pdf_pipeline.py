@@ -110,6 +110,7 @@ class LegacyStandardPdfPipeline(PaginatedPipeline):
             PagePreprocessingModel(
                 options=PagePreprocessingOptions(
                     images_scale=pipeline_options.images_scale,
+                    max_page_image_size=pipeline_options.max_page_image_size,
                     skip_cell_extraction=resolve_skip_cell_extraction(pipeline_options),
                 )
             ),

@@ -486,6 +486,14 @@ class Page(BaseModel):
         None  # Internal PDF backend. By default it is cleared during assembling.
     )
     _default_image_scale: float = 1.0  # Default image scale for external usage.
+    _max_image_size: int | None = None
+    """Ceiling on the longest edge, in pixels, of any image rendered for this page.
+
+    Page dimensions come from the document, so an outsized page would otherwise
+    render to an unbounded bitmap. Set once during preprocessing and applied to
+    every ``get_image`` call, so stages that ask for their own scale (table
+    structure, enrichment) stay bounded too.
+    """
     _image_cache: dict[
         float, Image
     ] = {}  # Cache of images in different scales. By default it is cleared during assembling.
@@ -506,6 +514,15 @@ class Page(BaseModel):
     ) -> Image | None:
         if self._backend is None:
             return self._image_cache.get(scale, None)
+
+        # The page-wide ceiling applies even when a caller asks for its own
+        # scale, so the tightest of the two wins.
+        if self._max_image_size is not None:
+            max_size = (
+                self._max_image_size
+                if max_size is None
+                else min(max_size, self._max_image_size)
+            )
 
         if max_size:
             assert self.size is not None

@@ -12,7 +12,7 @@ from docling_core.types.doc import BoundingBox
 from docling_core.types.doc.page import TextCell
 from PIL import ImageDraw
 from PIL.Image import Image
-from pydantic import BaseModel
+from pydantic import BaseModel, PositiveInt
 
 from docling.datamodel.base_models import Page
 from docling.datamodel.document import ConversionResult
@@ -41,6 +41,11 @@ class PagePreprocessingOptions(BaseModel):
     skip_cell_extraction: bool = (
         False  # Skip text cell extraction for VLM-only processing
     )
+    max_page_image_size: Optional[PositiveInt] = None
+    """Ceiling on the longest edge, in pixels, of a rendered page image.
+
+    None leaves rendering unbounded, which is only safe for trusted input.
+    """
 
 
 class PagePreprocessingModel(BasePageModel):
@@ -71,6 +76,10 @@ class PagePreprocessingModel(BasePageModel):
 
     # Generate the page image and store it in the page object
     def _populate_page_images(self, page: Page) -> Page:
+        # Set once, before the first render: every later get_image on this page
+        # -- including the scales later stages ask for -- is bounded by it.
+        page._max_image_size = self.options.max_page_image_size
+
         # default scale
         page.get_image(
             scale=1.0
