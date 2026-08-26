@@ -605,6 +605,7 @@ class StandardPdfPipeline(ConvertPipeline):
         self.preprocessing_model = PagePreprocessingModel(
             options=PagePreprocessingOptions(
                 images_scale=self.pipeline_options.images_scale,
+                max_page_image_size=self.pipeline_options.max_page_image_size,
                 skip_cell_extraction=resolve_skip_cell_extraction(
                     self.pipeline_options
                 ),

@@ -14,6 +14,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PositiveInt,
     field_validator,
     model_validator,
 )
@@ -1390,6 +1391,18 @@ class PaginatedPipelineOptions(ConvertPipelineOptions):
             )
         ),
     ] = 1.0
+    max_page_image_size: Annotated[
+        PositiveInt,
+        Field(
+            description=(
+                "Maximum length in pixels of the longest edge of a rendered page image. Page dimensions come from the "
+                "document, so without a ceiling a file declaring an outsized page (PDF permits up to 14400x14400 pt) "
+                "renders to a multi-gigabyte bitmap. A page that would exceed this has its effective scale reduced to "
+                "fit. The default sits well above any realistic page at any realistic scale, so ordinary documents are "
+                "unaffected."
+            )
+        ),
+    ] = 8192
     generate_page_images: Annotated[
         bool,
         Field(
