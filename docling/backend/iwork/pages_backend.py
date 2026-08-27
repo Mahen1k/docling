@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: The Docling Contributors
 # SPDX-License-Identifier: MIT
 
-"""Backends for Apple iWork documents.
+"""Backend for Apple Pages (``.pages``) documents.
 
-Currently limited to Pages (``.pages``). A ``.pages`` file is a ZIP container, but
-what is inside changed completely with Pages 5:
+A ``.pages`` file is a ZIP container, but what is inside changed completely with
+Pages 5:
 
 * **Pages 5 and later (2013 onwards)** store the document as ``Index/*.iwa`` —
   Snappy-framed protobuf whose schemas Apple has never published. This is what
@@ -13,36 +13,47 @@ what is inside changed completely with Pages 5:
   gzipped, alongside a ``QuickLook/Preview.pdf`` render that Apple stopped
   writing after that release.
 
-Both generations are read for their text here, so the backend is declarative: it
-builds a :class:`~docling_core.types.doc.DoclingDocument` directly rather than
-rendering pages and running layout analysis over them.
-
-Paragraph styles carry the document outline in both generations, so titles and
-headings are recovered from them, and tables are read from the structures each
-generation uses for them.
+Both are read into the same model, so the backend is declarative: it builds a
+:class:`~docling_core.types.doc.DoclingDocument` directly rather than rendering
+pages and running layout analysis over them.
 """
 
 import logging
 import mimetypes
-import re
 import zipfile
 import zlib
 from io import BytesIO
 from pathlib import Path
-from typing import NamedTuple
+from typing import TypeVar
+from urllib.parse import urlparse
 from xml.etree.ElementTree import Element
 
 import defusedxml.ElementTree as ET
 from docling_core.types.doc import (
+    ContentLayer,
     DocItemLabel,
     DoclingDocument,
     DocumentOrigin,
-    TableCell,
-    TableData,
+    ImageRef,
 )
+from docling_core.types.doc.items.group import ListGroup
+from docling_core.types.doc.items.text import TextItem
+from PIL import Image
+from pydantic import AnyUrl, ValidationError
 from typing_extensions import override
 
 from docling.backend.abstract_backend import DeclarativeDocumentBackend
+from docling.backend.iwork import pages_iwa, pages_xml
+from docling.backend.iwork.content import (
+    Block,
+    Comment,
+    Content,
+    ListLabel,
+    Paragraph,
+    Picture,
+    Run,
+    label_for_style,
+)
 from docling.backend.iwork.iwa import (
     IWAObject,
     is_encrypted,
@@ -57,15 +68,6 @@ from docling.exceptions import DocumentLoadError
 
 _log = logging.getLogger(__name__)
 
-
-class _Paragraph(NamedTuple):
-    """One block of body text with the label its Pages style implies."""
-
-    text: str
-    label: DocItemLabel
-    level: int | None
-
-
 _PAGES_MIMETYPE = "application/vnd.apple.pages"
 
 # DocumentOrigin only accepts a mimetype that the stdlib knows or that
@@ -75,139 +77,31 @@ _PAGES_MIMETYPE = "application/vnd.apple.pages"
 mimetypes.add_type(_PAGES_MIMETYPE, ".pages")
 
 _MODERN_INDEX_PREFIX = "Index/"
+
 _LEGACY_INDEX_MEMBERS = ("index.xml", "index.xml.gz")
-
-# An index.xml.gz can expand enormously relative to its stored size, so the
-# legacy path decompresses incrementally against this ceiling rather than
-# trusting the member size that max_total_bytes is computed from.
-_MAX_LEGACY_XML_BYTES = 100 * 1024 * 1024
-
-_TP_DOCUMENT_ARCHIVE = 10000
-"""Message type of ``TP.DocumentArchive``, the root object of a Pages document."""
-
-_TSWP_STORAGE_ARCHIVE = 2001
-"""Message type of ``TSWP.StorageArchive``, which holds a run of text.
-
-TSWP is Apple's shared text engine, so the same archive appears in Numbers and
-Keynote documents.
-"""
-
-_TSWP_PARAGRAPH_STYLE = 2022
-"""Message type of ``TSWP.ParagraphStyleArchive``, named by its ``TSS`` super."""
-
-_DOCUMENT_BODY_FIELD = 4
-"""Field of ``TP.DocumentArchive`` referencing the body ``TSWP.StorageArchive``."""
-
-_STORAGE_TEXT_FIELD = 3
-"""Field of ``TSWP.StorageArchive`` holding the text itself."""
-
-_STYLE_SUPER_FIELD = 1
-"""Field of ``TSWP.ParagraphStyleArchive`` holding its ``TSS.StyleArchive`` super."""
-
-_STYLE_NAME_FIELD = 1
-"""Field of ``TSS.StyleArchive`` holding the style's human-facing name."""
-
-_TST_TABLE_MODEL = 6001
-"""Message type of ``TST.TableModelArchive``, the root of one table."""
-
-_TST_TILE = 6002
-"""Message type of ``TST.Tile``, which lays a table's cells out into rows."""
-
-_TST_DATA_LIST = 6005
-"""Message type of ``TST.TableDataList``, a table's shared value table.
-
-Cells reference their contents by key rather than holding them, so two cells
-with the same text share a single entry.
-"""
-
-_TABLE_ROWS_FIELD = 6
-_TABLE_COLS_FIELD = 7
-_TABLE_HEADER_ROWS_FIELD = 9
-_TABLE_DATA_STORE_FIELD = 4
-"""Fields of ``TST.TableModelArchive``: geometry, header rows, and data store."""
-
-_STORE_TILES_FIELD = 3
-_STORE_STRINGS_FIELD = 4
-"""Fields of a table's data store: its tiles, and its string data list."""
-
-_TILE_ROWS_FIELD = 5
-_ROW_INDEX_FIELD = 1
-_ROW_STORAGE_FIELD = 3
-_ROW_OFFSETS_FIELD = 4
-"""Fields of ``TST.Tile`` and of one of its rows.
-
-A row holds a packed cell buffer plus one ``int16`` offset per column, where a
-negative offset marks a column with no cell.
-"""
-
-_CELL_VERSION = 4
-_CELL_TYPE_TEXT = 3
-_CELL_KEY_OFFSET = 16
-"""Layout of a packed cell.
-
-Byte 0 is the storage version and byte 1 the value type; a text cell holds the
-key of its string in the four bytes at ``_CELL_KEY_OFFSET``. Only this
-combination is decoded, so an unrecognised cell yields no text rather than
-misread bytes.
-"""
-
-_STORAGE_PARAGRAPH_STYLE_FIELD = 5
-"""Field of ``TSWP.StorageArchive`` holding the paragraph style run table.
-
-Each entry pairs a character index with a reference to the style that applies
-from there. Entries without a reference leave the preceding style in force.
-"""
-
-_SF_NAMESPACE = "http://developer.apple.com/namespaces/sf"
-_SF_PARAGRAPH = f"{{{_SF_NAMESPACE}}}p"
-# iWork '09 placeholder text. It is what the template shows before the author
-# types anything, so it must never be emitted as document content.
-_SF_GHOST_TEXT = f"{{{_SF_NAMESPACE}}}ghost-text"
-_SF_PARAGRAPH_STYLE = f"{{{_SF_NAMESPACE}}}paragraphstyle"
-_SFA_NAMESPACE = "http://developer.apple.com/namespaces/sfa"
-_SF_ATTR_IDENT = f"{{{_SF_NAMESPACE}}}ident"
-_SF_ATTR_NAME = f"{{{_SF_NAMESPACE}}}name"
-_SF_ATTR_STYLE = f"{{{_SF_NAMESPACE}}}style"
-_SF_ATTR_NUMCOLS = f"{{{_SF_NAMESPACE}}}numcols"
-_SF_ATTR_NUMROWS = f"{{{_SF_NAMESPACE}}}numrows"
-_SF_ATTR_HEADER_ROWS = f"{{{_SF_NAMESPACE}}}num-header-rows"
-_SFA_ATTR_STRING = f"{{{_SFA_NAMESPACE}}}s"
-_SF_TABULAR_MODEL = f"{{{_SF_NAMESPACE}}}tabular-model"
-_SF_GRID = f"{{{_SF_NAMESPACE}}}grid"
-_SF_CELL_TEXT = f"{{{_SF_NAMESPACE}}}ct"
-
-_SF_FURNITURE = frozenset(
-    {
-        f"{{{_SF_NAMESPACE}}}header",
-        f"{{{_SF_NAMESPACE}}}footer",
-        f"{{{_SF_NAMESPACE}}}footnotes",
-    }
-)
-"""Elements whose paragraphs are page furniture rather than body content.
-
-Each carries its own ``sf:text-body``, so they have to be pruned by element
-rather than by looking for the document's body. The IWA reader only ever sees
-the body storage, so skipping them keeps both generations in agreement about
-what the document contains.
-"""
-
-_HEADING_PATTERN = re.compile(r"^heading\s*(\d+)?$", re.IGNORECASE)
-"""Matches Pages' built-in heading styles, e.g. "Heading 1" or bare "Heading"."""
-
-# Apple marks inline attachments (images, footnote anchors) with U+FFFC inside
-# the text run. There is no text there to emit.
-_OBJECT_REPLACEMENT = "￼"
 
 
 class IWorkPagesDocumentBackend(DeclarativeDocumentBackend):
     """Extract text from Apple Pages documents of either generation.
 
     Known limitations:
-        * Only text cells are read from a table. A cell holding a number, a
-          date or a formula result is left empty rather than guessed at.
-        * Character formatting and lists are not recovered.
-        * Text boxes, headers, footers, footnotes and comments are not
-          included; only the main body storage is read, in both generations.
+        * Only text cells are read from a table, in either of the two storage
+          layouts Pages has used. A cell holding a number, a date or a formula
+          result is left empty rather than guessed at.
+        * A picture is placed where the document anchors it, but its caption,
+          its cropping and its accessibility description are not read.
+        * Bold, italic, underline, strikethrough, superscript, subscript and
+          hyperlinks are recovered; other character properties, such as colour
+          or capitalisation, have no equivalent here.
+        * A list item whose runs differ in formatting keeps its text but loses
+          the formatting, since a list item carries a single one.
+        * Text boxes are read from Pages 5+ documents, where they are floating
+          drawables owned by the document. An iWork '09 document keeps them in
+          the body flow, so they already appear there.
+        * Headers, footers and footnotes are recovered into the furniture
+          content layer and comments into the notes layer, so all of them stay
+          out of the reading order by default.
+        * A comment records its author but not the date it was written.
         * Password-protected documents cannot be read.
         * ``.pages`` bundles saved as a *directory* package rather than a single
           file are not recognised; the converter cannot address a directory as an
@@ -226,13 +120,12 @@ class IWorkPagesDocumentBackend(DeclarativeDocumentBackend):
         super().__init__(in_doc, path_or_stream, options)
         self.options: IWorkBackendOptions = options
 
-        self._paragraphs: list[_Paragraph] = []
-        self._tables: list[TableData] = []
+        self._content = Content(blocks=[])
         self._valid = False
 
         try:
             with zipfile.ZipFile(path_or_stream) as archive:
-                self._paragraphs, self._tables = self._read_document(archive)
+                self._content = self._read_document(archive)
         except DocumentLoadError:
             raise
         except RecursionError as exc:
@@ -260,9 +153,7 @@ class IWorkPagesDocumentBackend(DeclarativeDocumentBackend):
 
         self._valid = True
 
-    def _read_document(
-        self, archive: zipfile.ZipFile
-    ) -> tuple[list[_Paragraph], list[TableData]]:
+    def _read_document(self, archive: zipfile.ZipFile) -> Content:
         """Dispatch to the reader for whichever generation wrote the container."""
         infos = archive.infolist()
         if len(infos) > self.options.max_member_count:
@@ -286,11 +177,14 @@ class IWorkPagesDocumentBackend(DeclarativeDocumentBackend):
 
         names = {info.filename for info in infos}
         if any(name.startswith(_MODERN_INDEX_PREFIX) for name in names):
-            return self._read_iwa_document(archive, infos)
+            return pages_iwa.read_content(
+                archive, infos, self.options.max_file_bytes, self.document_hash
+            )
 
         legacy = next((n for n in _LEGACY_INDEX_MEMBERS if n in names), None)
         if legacy is not None:
-            return self._read_legacy_document(archive, legacy)
+            root = self._parse_legacy_index(archive, legacy)
+            return pages_xml.read_content(root, archive)
 
         raise DocumentLoadError(
             f"Document with hash {self.document_hash} is a ZIP archive but does "
@@ -298,101 +192,25 @@ class IWorkPagesDocumentBackend(DeclarativeDocumentBackend):
             "nor an index.xml."
         )
 
-    def _read_iwa_document(
-        self, archive: zipfile.ZipFile, infos: list[zipfile.ZipInfo]
-    ) -> tuple[list[_Paragraph], list[TableData]]:
-        """Read body text from the IWA object graph of a Pages 5+ document."""
-        objects: dict[int, IWAObject] = {}
-        for info in infos:
-            if not info.filename.endswith(".iwa"):
-                continue
-            if info.file_size > self.options.max_file_bytes:
-                raise DocumentLoadError(
-                    f"Pages archive member {info.filename} is {info.file_size} "
-                    f"bytes, exceeding the max_file_bytes limit of "
-                    f"{self.options.max_file_bytes}."
-                )
-            for obj in iter_objects(archive.read(info)):
-                objects[obj.identifier] = obj
-
-        document = next(
-            (o for o in objects.values() if o.message_type == _TP_DOCUMENT_ARCHIVE),
-            None,
-        )
-        if document is None:
-            raise DocumentLoadError(
-                f"Pages document with hash {self.document_hash} has no "
-                "TP.DocumentArchive; the container may be corrupt or "
-                "password-protected."
-            )
-
-        body_ref = read_fields(document.payload).get(_DOCUMENT_BODY_FIELD, [None])[0]
-        target = read_reference(body_ref) if isinstance(body_ref, bytes) else None
-        storage = objects.get(target) if target is not None else None
-        if storage is None or storage.message_type != _TSWP_STORAGE_ARCHIVE:
-            raise DocumentLoadError(
-                f"Pages document with hash {self.document_hash} does not reference "
-                "a body text storage."
-            )
-
-        fields = read_fields(storage.payload)
-        text = "".join(
-            value.decode("utf-8", errors="replace")
-            for value in fields.get(_STORAGE_TEXT_FIELD, [])
-            if isinstance(value, bytes)
-        )
-        styles = self._iwa_style_runs(fields, objects)
-        return _split_paragraphs(text, styles), _iwa_tables(objects)
-
-    @staticmethod
-    def _iwa_style_runs(
-        fields: dict[int, list[int | bytes]],
-        objects: dict[int, IWAObject],
-    ) -> list[tuple[int, str | None]]:
-        """Resolve the paragraph style run table to (character index, style name).
-
-        Entries without a style reference leave the previous style in force, so
-        only the ones that carry a reference are returned.
+    def _parse_legacy_index(self, archive: zipfile.ZipFile, member: str) -> Element:
+        """Decompress and parse the ``index.xml`` of an iWork '09 document.
 
         Args:
-            fields: Decoded fields of the body ``TSWP.StorageArchive``.
-            objects: Every object in the document, keyed by identifier.
+            archive: The open ``.pages`` container.
+            member: The name of its index member.
 
         Returns:
-            Character index and style name pairs, in document order.
+            The parsed root element.
+
+        Raises:
+            DocumentLoadError: If the member cannot be decompressed or parsed.
         """
-        table = fields.get(_STORAGE_PARAGRAPH_STYLE_FIELD, [])
-        if not table or not isinstance(table[0], bytes):
-            return []
-
-        runs: list[tuple[int, str | None]] = []
-        for entry in read_fields(table[0]).get(1, []):
-            if not isinstance(entry, bytes):
-                continue
-            parsed = read_fields(entry)
-            index = parsed.get(1, [None])[0]
-            reference = parsed.get(2, [None])[0]
-            if not isinstance(index, int) or not isinstance(reference, bytes):
-                continue
-            target = read_reference(reference)
-            style = objects.get(target) if target is not None else None
-            if style is None or style.message_type != _TSWP_PARAGRAPH_STYLE:
-                continue
-            runs.append((index, _iwa_style_name(style.payload)))
-
-        runs.sort(key=lambda run: run[0])
-        return runs
-
-    def _read_legacy_document(
-        self, archive: zipfile.ZipFile, member: str
-    ) -> tuple[list[_Paragraph], list[TableData]]:
-        """Read body text from the ``index.xml`` of an iWork '09 document."""
         raw = archive.read(member)
         if member.endswith(".gz"):
             # max_total_bytes only counts the stored size of a gzipped member, so
             # a small index.xml.gz could otherwise expand without bound. Cap the
             # output instead of using gzip.decompress, which has no limit.
-            limit = min(_MAX_LEGACY_XML_BYTES, self.options.max_total_bytes)
+            limit = min(pages_xml.MAX_LEGACY_XML_BYTES, self.options.max_total_bytes)
             try:
                 decompressor = zlib.decompressobj(wbits=31)
                 raw = decompressor.decompress(raw, limit)
@@ -416,23 +234,7 @@ class IWorkPagesDocumentBackend(DeclarativeDocumentBackend):
                 f"{self.document_hash}."
             ) from exc
 
-        style_names = {
-            element.get(_SF_ATTR_IDENT): element.get(_SF_ATTR_NAME)
-            for element in root.iter(_SF_PARAGRAPH_STYLE)
-            if element.get(_SF_ATTR_IDENT)
-        }
-
-        paragraphs: list[_Paragraph] = []
-        for para in _iter_body_paragraphs(root):
-            # itertext() would pull in the template placeholder text, which is
-            # not document content.
-            text = _clean("".join(_iter_text_excluding_ghosts(para)))
-            if not text:
-                continue
-            label, level = _label_for_style(style_names.get(para.get(_SF_ATTR_STYLE)))
-            paragraphs.append(_Paragraph(text, label, level))
-
-        return paragraphs, _read_legacy_tables(root)
+        return root
 
     @override
     def is_valid(self) -> bool:
@@ -463,407 +265,266 @@ class IWorkPagesDocumentBackend(DeclarativeDocumentBackend):
         )
         doc = DoclingDocument(name=self.file.stem or "file", origin=origin)
 
-        for paragraph in self._paragraphs:
-            if paragraph.label == DocItemLabel.TITLE:
-                doc.add_title(text=paragraph.text)
-            elif paragraph.label == DocItemLabel.SECTION_HEADER:
-                doc.add_heading(text=paragraph.text, level=paragraph.level or 1)
-            else:
-                doc.add_text(label=paragraph.label, text=paragraph.text)
+        lists = _ListStack(doc)
+        annotated: dict[str, TextItem] = {}
+        for block in self._content.blocks:
+            item = _add_block(doc, block, lists)
+            if isinstance(block, Paragraph) and item is not None:
+                for anchor in block.anchors:
+                    annotated.setdefault(anchor, item)
 
-        # Pages keeps tables outside the body text flow, so they cannot be
-        # interleaved with the paragraphs and are appended instead.
-        for table in self._tables:
-            doc.add_table(data=table)
-
+        _add_furniture(doc, self._content)
+        _add_comments(doc, self._content.comments, annotated)
         return doc
 
 
-def _iter_text_excluding_ghosts(element: Element) -> list[str]:
-    """Collect text under ``element``, skipping ``sf:ghost-text`` subtrees.
+class _ListStack:
+    """The list groups open while consecutive list items keep arriving.
 
-    Walked with an explicit stack rather than recursively: nesting depth in the
-    XML is attacker-controlled, and a recursive walk exhausts the interpreter
-    stack on a deeply nested document.
+    Pages records a nesting depth per paragraph rather than opening and closing
+    lists, so the groups a :class:`DoclingDocument` needs are inferred here: a
+    deeper item opens groups down to its depth, a shallower one closes back to
+    it, and any other paragraph ends the list entirely.
     """
-    parts: list[str] = []
-    # Each entry is (node, want_tail): want_tail entries emit the node's trailing
-    # text after its subtree has been visited.
-    stack: list[tuple[Element, bool]] = [(element, False)]
 
-    while stack:
-        node, want_tail = stack.pop()
-        if want_tail:
-            if node.tail:
-                parts.append(node.tail)
-            continue
+    def __init__(self, doc: DoclingDocument) -> None:
+        self._doc = doc
+        self._groups: list[ListGroup] = []
 
-        if node.text:
-            parts.append(node.text)
+    def close(self) -> None:
+        """End the list, so the next item starts a new one."""
+        self._groups.clear()
 
-        # Push in reverse so children pop in document order, each followed by its
-        # own tail. A ghost-text child is skipped but still contributes its tail.
-        for child in reversed(list(node)):
-            stack.append((child, True))
-            if child.tag != _SF_GHOST_TEXT:
-                stack.append((child, False))
+    def group_for(self, depth: int) -> ListGroup:
+        """Return the group a list item at ``depth`` belongs in, opening it if needed.
 
-    return parts
+        Args:
+            depth: The item's nesting depth, counted from zero.
 
-
-def _clean(text: str) -> str:
-    return text.replace(_OBJECT_REPLACEMENT, "").strip()
-
-
-def _iwa_style_name(payload: bytes) -> str | None:
-    """Read a paragraph style's name out of its ``TSS`` super message.
-
-    ``TSWP.ParagraphStyleArchive`` wraps a ``TSS.StyleArchive`` that carries the
-    human-facing name ("Body", "Heading 1"). Anonymous styles — the ones Pages
-    creates for ad-hoc formatting — have no name and are treated as body text.
-
-    Args:
-        payload: The encoded ``TSWP.ParagraphStyleArchive``.
-
-    Returns:
-        The style name, or None when the style is anonymous.
-    """
-    super_message = read_fields(payload).get(_STYLE_SUPER_FIELD, [None])[0]
-    if not isinstance(super_message, bytes):
-        return None
-    name = read_fields(super_message).get(_STYLE_NAME_FIELD, [None])[0]
-    if not isinstance(name, bytes):
-        return None
-    try:
-        return name.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
-
-
-def _split_paragraphs(
-    text: str, style_runs: list[tuple[int, str | None]]
-) -> list[_Paragraph]:
-    """Split a TSWP text run into labelled paragraphs.
-
-    Apple separates paragraphs with newlines and pads empty ones, so blank
-    results are dropped rather than emitted as empty text items. The style runs
-    are keyed by character index into ``text``, and each one stays in force until
-    the next begins.
-
-    Args:
-        text: The concatenated text of the body storage.
-        style_runs: Character index and style name pairs, in document order.
-
-    Returns:
-        The non-empty paragraphs, each labelled by its style.
-    """
-    paragraphs: list[_Paragraph] = []
-    offset = 0
-    run_index = 0
-    current: str | None = None
-
-    for line in text.split("\n"):
-        # Advance through the style table to whichever run covers this line.
-        while run_index < len(style_runs) and style_runs[run_index][0] <= offset:
-            current = style_runs[run_index][1]
-            run_index += 1
-
-        cleaned = _clean(line)
-        if cleaned:
-            label, level = _label_for_style(current)
-            paragraphs.append(_Paragraph(cleaned, label, level))
-        offset += len(line) + 1  # + 1 for the newline that split consumed
-
-    return paragraphs
-
-
-def _read_legacy_tables(root: Element) -> list[TableData]:
-    """Build table data from the ``sf:tabular-model`` elements of an '09 document.
-
-    Cells are stored flat in ``sf:datasource``, in row-major order, so the grid
-    dimensions on ``sf:grid`` are what give them their positions.
-
-    Args:
-        root: The parsed ``index.xml`` root element.
-
-    Returns:
-        One :class:`TableData` per table, in document order.
-    """
-    tables: list[TableData] = []
-
-    for model in root.iter(_SF_TABULAR_MODEL):
-        grid = next(iter(model.iter(_SF_GRID)), None)
-        if grid is None:
-            continue
-
-        num_cols = _int_attr(grid, _SF_ATTR_NUMCOLS)
-        num_rows = _int_attr(grid, _SF_ATTR_NUMROWS)
-        header_rows = _int_attr(model, _SF_ATTR_HEADER_ROWS) or 0
-        if not num_cols or not num_rows:
-            continue
-
-        values = [
-            _clean(cell.get(_SFA_ATTR_STRING) or "".join(cell.itertext()))
-            for cell in model.iter(_SF_CELL_TEXT)
-        ]
-        if not values:
-            continue
-
-        cells: list[TableCell] = []
-        for index, text in enumerate(values[: num_cols * num_rows]):
-            row, col = divmod(index, num_cols)
-            cells.append(
-                TableCell(
-                    text=text,
-                    start_row_offset_idx=row,
-                    end_row_offset_idx=row + 1,
-                    start_col_offset_idx=col,
-                    end_col_offset_idx=col + 1,
-                    column_header=row < header_rows,
+        Returns:
+            The innermost open group.
+        """
+        del self._groups[depth + 1 :]
+        while len(self._groups) <= depth:
+            self._groups.append(
+                self._doc.add_list_group(
+                    name="list", parent=self._groups[-1] if self._groups else None
                 )
             )
+        return self._groups[depth]
 
-        tables.append(
-            TableData(num_rows=num_rows, num_cols=num_cols, table_cells=cells)
+
+def _add_comments(
+    doc: DoclingDocument, comments: list[Comment], annotated: dict[str, TextItem]
+) -> None:
+    """Add the document's comments, linked to the text they annotate.
+
+    Comments go into the notes content layer, where the Word backend puts them
+    too, and each is attached to the item holding the text it was written about
+    whenever that text was recovered.
+
+    Args:
+        doc: The document being built.
+        comments: The comments read from the Pages document.
+        annotated: The item each comment anchor was recovered into.
+    """
+    for comment in comments:
+        target = annotated.get(comment.anchor)
+        doc.add_comment(text=comment.text, targets=[target] if target else None)
+
+
+def _add_furniture(doc: DoclingDocument, content: Content) -> None:
+    """Add the document's headers, footers and footnotes.
+
+    They go into the furniture layer, where the Word backend puts a header and a
+    footer too, so they are available to callers that ask for it but stay out of
+    the reading order by default.
+
+    Args:
+        doc: The document being built.
+        content: The content read from the Pages document.
+    """
+    for paragraphs, label in (
+        (content.headers, DocItemLabel.PAGE_HEADER),
+        (content.footers, DocItemLabel.PAGE_FOOTER),
+        (content.footnotes, DocItemLabel.FOOTNOTE),
+    ):
+        for paragraph in paragraphs:
+            _add_runs(doc, paragraph, label, ContentLayer.FURNITURE)
+
+
+def _add_block(
+    doc: DoclingDocument, block: Block, lists: _ListStack
+) -> TextItem | None:
+    """Add one block of content, in the order Pages lays the document out.
+
+    Args:
+        doc: The document being built.
+        block: The block to add.
+        lists: The list groups currently open.
+
+    Returns:
+        The item a paragraph became, so a comment can be attached to it, or None
+        for anything a comment cannot annotate.
+    """
+    if isinstance(block, Paragraph):
+        return _add_paragraph(doc, block, lists)
+
+    # A table or a picture ends any list it follows, the same as body text.
+    lists.close()
+    if isinstance(block, Picture):
+        _add_picture(doc, block)
+    else:
+        doc.add_table(data=block)
+    return None
+
+
+def _add_picture(doc: DoclingDocument, picture: Picture) -> None:
+    """Add one picture, embedding its image when the bytes can be decoded.
+
+    Args:
+        doc: The document being built.
+        picture: The picture to add.
+    """
+    image: ImageRef | None = None
+    if picture.data is not None:
+        try:
+            with Image.open(BytesIO(picture.data)) as opened:
+                image = ImageRef.from_pil(image=opened.convert("RGB"), dpi=72)
+        except (OSError, ValueError) as exc:
+            # Pages stores whatever the author placed, including formats Pillow
+            # has no decoder for. The picture still belongs in the flow.
+            _log.debug("Could not decode Pages image %s: %s", picture.name, exc)
+
+    doc.add_picture(image=image)
+
+
+def _add_paragraph(
+    doc: DoclingDocument, paragraph: Paragraph, lists: _ListStack
+) -> TextItem | None:
+    """Add one paragraph, as a heading, a list item or body text.
+
+    Args:
+        doc: The document being built.
+        paragraph: The paragraph to add.
+        lists: The list groups currently open.
+
+    Returns:
+        The item the paragraph became, or its first when its runs differ.
+    """
+    if paragraph.list_label is None:
+        lists.close()
+    else:
+        return _add_list_item(doc, paragraph, paragraph.list_label, lists)
+
+    if paragraph.label == DocItemLabel.TITLE:
+        return doc.add_title(text=paragraph.text)
+    if paragraph.label == DocItemLabel.SECTION_HEADER:
+        return doc.add_heading(text=paragraph.text, level=paragraph.level or 1)
+
+    return _add_runs(doc, paragraph, paragraph.label)
+
+
+def _add_runs(
+    doc: DoclingDocument,
+    paragraph: Paragraph,
+    label: DocItemLabel,
+    content_layer: ContentLayer | None = None,
+) -> TextItem:
+    """Add a paragraph's runs, keeping the formatting attached to each one.
+
+    ``TextItem`` carries a single ``Formatting`` and a single hyperlink, so a
+    paragraph whose runs differ in either has to become an inline group of items
+    — the same shape the Word and HTML backends produce for mixed runs.
+
+    Args:
+        doc: The document being built.
+        paragraph: The paragraph to add.
+        label: The label to give the item, or every item of the group.
+        content_layer: The layer to add to, or None for the document's default.
+
+    Returns:
+        The item added, or the first of the group. A comment annotates a stretch
+        of the paragraph, and the first item is the one that always exists,
+        whichever run that stretch began in.
+    """
+    runs = [run for run in paragraph.runs if run.text]
+    if _uniform(runs):
+        first = runs[0] if runs else Run("", None)
+        return doc.add_text(
+            label=label,
+            text=paragraph.text,
+            formatting=first.formatting,
+            hyperlink=_hyperlink(first.hyperlink),
+            content_layer=content_layer,
         )
 
-    return tables
+    group = doc.add_inline_group(content_layer=content_layer)
+    items = [
+        doc.add_text(
+            label=label,
+            text=run.text,
+            formatting=run.formatting,
+            hyperlink=_hyperlink(run.hyperlink),
+            parent=group,
+            content_layer=content_layer,
+        )
+        for run in runs
+    ]
+    return items[0]
 
 
-def _int_attr(element: Element, name: str) -> int | None:
-    """Read an integer attribute, tolerating absent or malformed values."""
-    raw = element.get(name)
-    if raw is None:
+def _add_list_item(
+    doc: DoclingDocument, paragraph: Paragraph, label: ListLabel, lists: _ListStack
+) -> TextItem:
+    """Add one list item under the group its nesting depth belongs to."""
+    group = lists.group_for(label.depth)
+    runs = [run for run in paragraph.runs if run.text]
+    uniform = runs[0] if runs and _uniform(runs) else Run("", None)
+    return doc.add_list_item(
+        text=paragraph.text,
+        enumerated=label.enumerated,
+        marker=label.marker,
+        parent=group,
+        formatting=uniform.formatting,
+        hyperlink=_hyperlink(uniform.hyperlink),
+    )
+
+
+def _uniform(runs: list[Run]) -> bool:
+    """Report whether every run shares one formatting and one link.
+
+    ``Formatting`` is a model rather than a hashable value, so the runs are
+    compared against the first rather than deduplicated through a set.
+    """
+    if len(runs) <= 1:
+        return True
+    first = runs[0]
+    return all(
+        run.formatting == first.formatting and run.hyperlink == first.hyperlink
+        for run in runs
+    )
+
+
+def _hyperlink(address: str | None) -> AnyUrl | Path | None:
+    """Resolve a link's address to a URL or a local path.
+
+    A Pages document can link to a file next to it as well as to a URL, and an
+    address Pydantic will not accept is dropped rather than allowed to fail the
+    whole conversion.
+
+    Args:
+        address: The address the document recorded, if any.
+
+    Returns:
+        The address as a URL or a path, or None when there is none to use.
+    """
+    if not address:
         return None
+    if not urlparse(address).scheme:
+        return Path(address)
     try:
-        return int(raw)
-    except ValueError:
+        return AnyUrl(address)
+    except ValidationError:
+        _log.debug("Skipping malformed Pages hyperlink address: %r", address)
         return None
-
-
-def _label_for_style(style_name: str | None) -> tuple[DocItemLabel, int | None]:
-    """Map an iWork paragraph style name onto a Docling label.
-
-    Pages names its built-in styles the same way in both container generations
-    ("Title", "Heading 1", "Subheading", "Body"), so one mapping serves the IWA
-    and XML readers alike. Custom styles are unknown to us and stay body text.
-
-    Args:
-        style_name: The paragraph style name, or None when the run inherits one.
-
-    Returns:
-        The label to use, and the heading level when the label is a section
-        header.
-    """
-    if not style_name:
-        return DocItemLabel.TEXT, None
-
-    name = style_name.strip()
-    lowered = name.casefold()
-
-    if lowered == "title":
-        return DocItemLabel.TITLE, None
-    if lowered in {"subtitle", "subheading"}:
-        return DocItemLabel.SECTION_HEADER, 2
-
-    match = _HEADING_PATTERN.match(name)
-    if match:
-        # A bare "Heading" is the top level: Pages' Layout template pairs it
-        # with "Subheading" rather than numbering them.
-        level = int(match.group(1)) if match.group(1) else 1
-        return DocItemLabel.SECTION_HEADER, min(level, 6)
-
-    return DocItemLabel.TEXT, None
-
-
-def _iter_body_paragraphs(root: Element) -> list[Element]:
-    """Collect the body paragraphs of an '09 document, skipping page furniture.
-
-    Headers, footers and footnotes each hold their own ``sf:text-body``, so a
-    plain ``root.iter()`` would pull their paragraphs into the body flow. They
-    are pruned instead, which matches the IWA reader: it follows
-    ``TP.DocumentArchive`` to the body storage and never sees them.
-
-    Args:
-        root: The parsed ``index.xml`` root element.
-
-    Returns:
-        The body paragraphs, in document order.
-    """
-    paragraphs: list[Element] = []
-    # Explicit stack, for the same reason the text walk uses one: nesting depth
-    # is attacker-controlled.
-    stack: list[Element] = [root]
-
-    while stack:
-        node = stack.pop()
-        if node.tag == _SF_PARAGRAPH:
-            paragraphs.append(node)
-        for child in reversed(list(node)):
-            if child.tag not in _SF_FURNITURE:
-                stack.append(child)
-
-    return paragraphs
-
-
-def _iwa_tables(objects: dict[int, IWAObject]) -> list[TableData]:
-    """Build table data from the ``TST`` archives of a Pages 5+ document.
-
-    A table keeps its geometry on the model, its cell contents in a shared value
-    list, and the placement of those values in tiles. Cells reference their value
-    by key, so equal values share one entry — which is why the tiles have to be
-    read rather than assuming the value list is already in cell order.
-
-    Args:
-        objects: Every object in the document, keyed by identifier.
-
-    Returns:
-        One :class:`TableData` per table that could be read, in object order.
-    """
-    tables: list[TableData] = []
-
-    for model in objects.values():
-        if model.message_type != _TST_TABLE_MODEL:
-            continue
-
-        fields = _safe_fields(model.payload)
-        num_rows = fields.get(_TABLE_ROWS_FIELD, [None])[0]
-        num_cols = fields.get(_TABLE_COLS_FIELD, [None])[0]
-        store_raw = fields.get(_TABLE_DATA_STORE_FIELD, [None])[0]
-        if not isinstance(num_rows, int) or not isinstance(num_cols, int):
-            continue
-        if not num_rows or not num_cols or not isinstance(store_raw, bytes):
-            continue
-
-        header_rows = fields.get(_TABLE_HEADER_ROWS_FIELD, [0])[0]
-        store = _safe_fields(store_raw)
-        strings = _iwa_string_table(store, objects)
-
-        cells: list[TableCell] = []
-        for tile in _iwa_tiles(store, objects):
-            cells.extend(
-                _iwa_tile_cells(
-                    tile,
-                    strings,
-                    num_cols,
-                    header_rows if isinstance(header_rows, int) else 0,
-                )
-            )
-
-        if cells:
-            tables.append(
-                TableData(num_rows=num_rows, num_cols=num_cols, table_cells=cells)
-            )
-
-    return tables
-
-
-def _iwa_string_table(
-    store: dict[int, list[int | bytes]], objects: dict[int, IWAObject]
-) -> dict[int, str]:
-    """Read a table's shared strings, keyed as its cells reference them."""
-    reference = store.get(_STORE_STRINGS_FIELD, [None])[0]
-    target = read_reference(reference) if isinstance(reference, bytes) else None
-    data_list = objects.get(target) if target is not None else None
-    if data_list is None or data_list.message_type != _TST_DATA_LIST:
-        return {}
-
-    strings: dict[int, str] = {}
-    for entry in _safe_fields(data_list.payload).get(3, []):
-        if not isinstance(entry, bytes):
-            continue
-        parsed = _safe_fields(entry)
-        key = parsed.get(1, [None])[0]
-        value = next((v for v in parsed.get(3, []) if isinstance(v, bytes)), None)
-        if isinstance(key, int) and value is not None:
-            strings[key] = value.decode("utf-8", errors="replace")
-    return strings
-
-
-def _iwa_tiles(
-    store: dict[int, list[int | bytes]], objects: dict[int, IWAObject]
-) -> list[IWAObject]:
-    """Resolve the tiles a table's data store points at."""
-    tiles: list[IWAObject] = []
-    container = store.get(_STORE_TILES_FIELD, [None])[0]
-    if not isinstance(container, bytes):
-        return tiles
-
-    for entry in _safe_fields(container).get(1, []):
-        if not isinstance(entry, bytes):
-            continue
-        reference = _safe_fields(entry).get(2, [None])[0]
-        target = read_reference(reference) if isinstance(reference, bytes) else None
-        tile = objects.get(target) if target is not None else None
-        if tile is not None and tile.message_type == _TST_TILE:
-            tiles.append(tile)
-    return tiles
-
-
-def _iwa_tile_cells(
-    tile: IWAObject, strings: dict[int, str], num_cols: int, header_rows: int
-) -> list[TableCell]:
-    """Read one tile's cells, placing them by each row's per-column offsets."""
-    cells: list[TableCell] = []
-
-    for row_message in _safe_fields(tile.payload).get(_TILE_ROWS_FIELD, []):
-        if not isinstance(row_message, bytes):
-            continue
-        row = _safe_fields(row_message)
-        row_index = row.get(_ROW_INDEX_FIELD, [None])[0]
-        storage = row.get(_ROW_STORAGE_FIELD, [None])[0]
-        offsets = row.get(_ROW_OFFSETS_FIELD, [None])[0]
-        if not isinstance(row_index, int):
-            continue
-        if not isinstance(storage, bytes) or not isinstance(offsets, bytes):
-            continue
-
-        for column in range(min(num_cols, len(offsets) // 2)):
-            start = int.from_bytes(
-                offsets[column * 2 : column * 2 + 2], "little", signed=True
-            )
-            text = _iwa_cell_text(storage, start, strings)
-            if text is None:
-                continue
-            cells.append(
-                TableCell(
-                    text=text,
-                    start_row_offset_idx=row_index,
-                    end_row_offset_idx=row_index + 1,
-                    start_col_offset_idx=column,
-                    end_col_offset_idx=column + 1,
-                    column_header=row_index < header_rows,
-                )
-            )
-
-    return cells
-
-
-def _iwa_cell_text(storage: bytes, start: int, strings: dict[int, str]) -> str | None:
-    """Read one packed cell, or None when there is nothing readable there.
-
-    Only the text cell layout is decoded. Any other value type — a number, a
-    date, a formula result — is skipped rather than guessed at from bytes whose
-    meaning has not been established against a real document.
-    """
-    if start < 0 or start + _CELL_KEY_OFFSET + 4 > len(storage):
-        return None
-    if storage[start] != _CELL_VERSION or storage[start + 1] != _CELL_TYPE_TEXT:
-        return None
-
-    key_at = start + _CELL_KEY_OFFSET
-    key = int.from_bytes(storage[key_at : key_at + 4], "little")
-    return strings.get(key)
-
-
-def _safe_fields(payload: bytes) -> dict[int, list[int | bytes]]:
-    """Decode a message, treating an unreadable one as empty.
-
-    The table archives carry sub-messages this reader has no need to understand,
-    some of which use wire types the fields it does want never use. Failing the
-    whole document over one of them would be wrong.
-    """
-    try:
-        return read_fields(payload)
-    except DocumentLoadError:
-        return {}
